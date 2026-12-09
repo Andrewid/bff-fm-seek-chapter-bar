@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        BFF.fm Seek & Chapter Bar
 // @namespace   local.bff.fm.player
-// @version     1.5
+// @version     1.6
 // @description Jump to extracted playlist track timestamps via delta skip math on BFF.fm
 // @match       *://*.bff.fm/*
 // @grant       none
@@ -14,31 +14,62 @@
 
   if (window.__bffSeekBarTimer) {
     clearInterval(window.__bffSeekBarTimer);
+    window.__bffSeekBarTimer = null;
   }
   if (window.__bffSeekStepTimer) {
     clearInterval(window.__bffSeekStepTimer);
+    window.__bffSeekStepTimer = null;
+  }
+  if (window.__bffSeekObserver) {
+    window.__bffSeekObserver.disconnect();
+    window.__bffSeekObserver = null;
+  }
+  if (window.__bffSeekResizeHandler) {
+    window.removeEventListener('resize', window.__bffSeekResizeHandler);
+    window.__bffSeekResizeHandler = null;
+  }
+  if (window.__bffSeekVisibilityHandler) {
+    document.removeEventListener('visibilitychange', window.__bffSeekVisibilityHandler);
+    window.__bffSeekVisibilityHandler = null;
   }
 
+  const domCache = {
+    caption: null,
+    fwdBtn: null,
+    backBtn: null,
+    playerBar: null,
+    clock: null,
+    bar: null,
+    toggleBtn: null
+  };
+
   let chapterEntries = [];
+  let chapterSignature = '';
   let lastRenderedClock = '';
+  let lastPlayerHeight = -1;
   let isBarVisible = true;
   let hasUserStartedOrMoved = false;
+  let observerDebounceTimer = null;
 
-  function ensureHelperStyles() {
-    if (document.getElementById('bff-seek-helper-style')) return;
-    const style = document.createElement('style');
-    style.id = 'bff-seek-helper-style';
-    style.textContent = `
-      time.TracklistItem-timestamp[data-bff-seek-bound="1"] {
-        cursor: pointer;
-        text-underline-offset: 2px;
-      }
-      time.TracklistItem-timestamp[data-bff-seek-bound="1"].is-active-track {
-        color: #d8dde6;
-        text-decoration: underline;
-      }
-    `;
-    document.head.appendChild(style);
+  function getCachedNode(key, selector) {
+    const cached = domCache[key];
+    if (cached && cached.isConnected) {
+      return cached;
+    }
+    const found = document.querySelector(selector);
+    domCache[key] = found || null;
+    return domCache[key];
+  }
+
+  function applyTimestampVisualState(timeEl, isActive, isHovered) {
+    if (!timeEl) return;
+    if (isActive || isHovered) {
+      timeEl.style.color = '#d8dde6';
+      timeEl.style.textDecoration = 'underline';
+    } else {
+      timeEl.style.color = '';
+      timeEl.style.textDecoration = '';
+    }
   }
 
   function parseTimestampToSeconds(raw) {
@@ -71,7 +102,7 @@
   }
 
   function getCaptionTimes() {
-    const cap = document.querySelector('.MusicPlayer-archiveMode .SourceInfo-caption');
+    const cap = getCachedNode('caption', '.MusicPlayer-archiveMode .SourceInfo-caption');
     const rawText = cap && cap.textContent ? cap.textContent.trim() : '';
     const matches = [...rawText.matchAll(/(\d{1,2}:)?\d{1,2}:\d{2}/g)]
       .map((m) => parseTimestampToSeconds(m[0]))
@@ -97,13 +128,13 @@
   function clickSkipStep(direction) {
     hasUserStartedOrMoved = true;
     if (direction > 0) {
-      const fwdBtn = document.querySelector('.AdvancedPlaybackControls-skipForwardButton');
+      const fwdBtn = getCachedNode('fwdBtn', '.AdvancedPlaybackControls-skipForwardButton');
       if (fwdBtn) {
         fwdBtn.click();
         return 15;
       }
     } else if (direction < 0) {
-      const backBtn = document.querySelector('.AdvancedPlaybackControls-skipBackButton');
+      const backBtn = getCachedNode('backBtn', '.AdvancedPlaybackControls-skipBackButton');
       if (backBtn) {
         backBtn.click();
         return -30;
@@ -162,7 +193,6 @@
   }
 
   function bindPlaylistTimestamps() {
-    ensureHelperStyles();
     const items = [...document.querySelectorAll('li.Tracklisting-listItem, ol li, .Playlist-item, [itemtype*="MusicRecording"]')].filter(
       (el) => !el.closest('#bff-custom-seek-bar')
     );
@@ -177,8 +207,18 @@
 
       if (!timeEl.dataset.bffSeekBound) {
         timeEl.dataset.bffSeekBound = '1';
-        timeEl.classList.remove('is-active-track');
+        timeEl.dataset.bffHover = '0';
+        timeEl.style.cursor = 'pointer';
+        timeEl.style.textUnderlineOffset = '2px';
         timeEl.title = `Jump to ${formatHms(seconds)}`;
+        timeEl.addEventListener('mouseenter', () => {
+          timeEl.dataset.bffHover = '1';
+          applyTimestampVisualState(timeEl, timeEl.dataset.bffActive === '1', true);
+        });
+        timeEl.addEventListener('mouseleave', () => {
+          timeEl.dataset.bffHover = '0';
+          applyTimestampVisualState(timeEl, timeEl.dataset.bffActive === '1', false);
+        });
         timeEl.addEventListener('click', (e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -203,16 +243,29 @@
     return chapters;
   }
 
-  function positionToggleNearPlayPause() {
-    const toggleBtn = document.getElementById('bff-seek-toggle-btn');
+  function syncLayoutPositions(force = false) {
+    const playerBar = getCachedNode('playerBar', '.MusicPlayer-activePlayerBar');
+    const bar = getCachedNode('bar', '#bff-custom-seek-bar');
+    const toggleBtn = getCachedNode('toggleBtn', '#bff-seek-toggle-btn');
+
+    const playerRect = playerBar ? playerBar.getBoundingClientRect() : null;
+    const playerHeight = playerRect && playerRect.height > 0 ? Math.round(playerRect.height) : 0;
+    const heightChanged = force || playerHeight !== lastPlayerHeight;
+    lastPlayerHeight = playerHeight;
+
+    if (bar && heightChanged) {
+      bar.style.bottom = `${playerHeight > 0 ? playerHeight + 16 : 84}px`;
+    }
+
     if (!toggleBtn) return;
+    if (!heightChanged && toggleBtn.style.left && toggleBtn.style.top) return;
 
     const btnSize = 28;
     const playTarget =
       document.querySelector('.MusicPlayer-activePlayerBar .ProgressPlayButton-progressRing') ||
       document.querySelector('.MusicPlayer-activePlayerBar .MusicPlayer-playButton.ProgressPlayButton') ||
       document.querySelector('.MusicPlayer-activePlayerBar .MusicPlayer-playButton') ||
-      document.querySelector('.MusicPlayer-activePlayerBar');
+      playerBar;
 
     if (playTarget) {
       const playRect = playTarget.getBoundingClientRect();
@@ -233,20 +286,23 @@
 
   function setBarVisibility(visible) {
     isBarVisible = Boolean(visible);
-    const bar = document.getElementById('bff-custom-seek-bar');
+    const bar = getCachedNode('bar', '#bff-custom-seek-bar');
     if (bar) {
       bar.style.display = isBarVisible ? 'flex' : 'none';
     }
-    const toggleBtn = document.getElementById('bff-seek-toggle-btn');
+    const toggleBtn = getCachedNode('toggleBtn', '#bff-seek-toggle-btn');
     if (toggleBtn) {
       toggleBtn.title = isBarVisible ? 'Hide Seek & Chapter Bar' : 'Show Seek & Chapter Bar';
       toggleBtn.style.borderColor = isBarVisible ? '#818cf8' : '#4b5563';
       toggleBtn.style.background = isBarVisible ? '#1e1b4b' : '#23242a';
     }
+    if (isBarVisible) {
+      syncLayoutPositions(true);
+    }
   }
 
   function ensureToggleButton() {
-    let btn = document.getElementById('bff-seek-toggle-btn');
+    let btn = getCachedNode('toggleBtn', '#bff-seek-toggle-btn');
     if (!btn) {
       btn = document.createElement('button');
       btn.id = 'bff-seek-toggle-btn';
@@ -276,13 +332,14 @@
         setBarVisibility(!isBarVisible);
       });
       document.body.appendChild(btn);
+      domCache.toggleBtn = btn;
     }
-    positionToggleNearPlayPause();
+    syncLayoutPositions(true);
     setBarVisibility(isBarVisible);
   }
 
   function updateTrackProgress() {
-    positionToggleNearPlayPause();
+    if (document.hidden) return;
 
     const { hasCaption, currentSeconds, totalSeconds } = getCaptionTimes();
     const playingOrMoved = isArchivePlaying() || hasUserStartedOrMoved || (currentSeconds !== null && currentSeconds > 0);
@@ -293,7 +350,7 @@
       ? (formattedTotal ? `${formattedCurrent} / ${formattedTotal}` : formattedCurrent)
       : 'Ready';
 
-    const clock = document.getElementById('bff-seek-clock');
+    const clock = getCachedNode('clock', '#bff-seek-clock');
     if (clock && nextClockText !== lastRenderedClock) {
       lastRenderedClock = nextClockText;
       clock.textContent = nextClockText;
@@ -343,7 +400,8 @@
       }
 
       if (entry.timeEl) {
-        entry.timeEl.classList.toggle('is-active-track', isActive);
+        entry.timeEl.dataset.bffActive = isActive ? '1' : '0';
+        applyTimestampVisualState(entry.timeEl, isActive, entry.timeEl.dataset.bffHover === '1');
       }
     }
   }
@@ -372,20 +430,30 @@
     const chapters = bindPlaylistTimestamps();
     ensureToggleButton();
 
+    const nextSignature = chapters.map((c) => `${c.seconds}|${c.label}`).join('||');
+    if (getCachedNode('bar', '#bff-custom-seek-bar') && nextSignature === chapterSignature) {
+      syncLayoutPositions(true);
+      updateTrackProgress();
+      return;
+    }
+
+    chapterSignature = nextSignature;
     for (const oldBar of document.querySelectorAll('#bff-custom-seek-bar')) {
       oldBar.remove();
     }
+    domCache.bar = null;
+    domCache.clock = null;
     chapterEntries = [];
     lastRenderedClock = '';
+    lastPlayerHeight = -1;
 
-    const playerBar = document.querySelector('.MusicPlayer-activePlayerBar');
     const bar = document.createElement('div');
     bar.id = 'bff-custom-seek-bar';
     bar.style.cssText = [
       'position:fixed',
       'left:12px',
       'right:12px',
-      'bottom:' + (playerBar ? `${playerBar.getBoundingClientRect().height + 16}px` : '84px'),
+      'bottom:84px',
       'z-index:99999',
       'display:' + (isBarVisible ? 'flex' : 'none'),
       'flex-wrap:wrap',
@@ -412,6 +480,7 @@
     clock.textContent = '00:00:00';
     clock.style.cssText = 'min-width:132px;font-size:12px;font-variant-numeric:tabular-nums;padding:0 6px;color:#9ca3af;';
     bar.appendChild(clock);
+    domCache.clock = clock;
 
     for (const [label, delta] of [
       ['-30s', -30],
@@ -434,15 +503,50 @@
     }
 
     document.body.appendChild(bar);
+    domCache.bar = bar;
+    syncLayoutPositions(true);
     updateTrackProgress();
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', buildBar);
-  } else {
-    buildBar();
+  function setupObserver() {
+    if (!document.body) return;
+    const observer = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        const target = m.target && m.target.nodeType === 1 ? m.target : m.target?.parentElement;
+        if (target && (target.closest('#bff-custom-seek-bar') || target.closest('#bff-seek-toggle-btn'))) {
+          continue;
+        }
+        clearTimeout(observerDebounceTimer);
+        observerDebounceTimer = setTimeout(() => {
+          buildBar();
+        }, 260);
+        break;
+      }
+    });
+
+    observer.observe(document.body, { childList: true, subtree: true });
+    window.__bffSeekObserver = observer;
   }
 
-  window.addEventListener('resize', positionToggleNearPlayPause);
+  window.__bffSeekResizeHandler = () => syncLayoutPositions(true);
+  window.__bffSeekVisibilityHandler = () => {
+    if (!document.hidden) {
+      syncLayoutPositions(true);
+      updateTrackProgress();
+    }
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => {
+      buildBar();
+      setupObserver();
+    });
+  } else {
+    buildBar();
+    setupObserver();
+  }
+
+  window.addEventListener('resize', window.__bffSeekResizeHandler);
+  document.addEventListener('visibilitychange', window.__bffSeekVisibilityHandler);
   window.__bffSeekBarTimer = setInterval(updateTrackProgress, 500);
 })();
